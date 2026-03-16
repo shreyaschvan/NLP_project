@@ -1,0 +1,145 @@
+!pip install -U transformers
+!pip install transformers torch pandas scikit-learn --quiet
+import pandas as pd
+import torch
+from torch.utils.data import Dataset
+from sklearn.model_selection import train_test_split
+from transformers import AutoTokenizer, AutoModelForSequenceClassification, Trainer, TrainingArguments
+from sklearn.metrics import accuracy_score, f1_score
+from sklearn.utils import resample
+from torch.utils.data import Dataset
+import os
+
+os.environ["WANDB_DISABLED"] = "true"
+
+df = pd.read_csv("/content/balanced_100_reddit.csv")
+print("Original Label Counts:", df["Flair"].value_counts())
+
+label_map = {label: idx for idx, label in enumerate(df["Flair"].unique())}
+df["Label"] = df["Flair"].map(label_map)
+
+df_balanced = (
+    df.groupby("Label")
+    .apply(lambda x: x.sample(df["Label"].value_counts().max(), replace=True))
+    .reset_index(drop=True)
+)
+
+print("Balanced Label Counts:", df_balanced["Label"].value_counts())
+
+X_train, X_val, y_train, y_val = train_test_split(
+    df_balanced["Text"],
+    df_balanced["Label"],
+    test_size=0.2,
+    stratify=df_balanced["Label"],
+    random_state=42
+)
+
+class RedditDataset(Dataset):
+    def __init__(self, texts, labels, tokenizer, max_len=256):
+        self.texts = texts
+        self.labels = labels
+        self.tokenizer = tokenizer
+        self.max_len = max_len
+
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, idx):
+        encodings = self.tokenizer(
+            self.texts.iloc[idx],
+            truncation=True,
+            padding="max_length",
+            max_length=self.max_len,
+            return_tensors="pt"
+        )
+        return {
+            "input_ids": encodings["input_ids"].squeeze(),
+            "attention_mask": encodings["attention_mask"].squeeze(),
+            "labels": torch.tensor(self.labels.iloc[idx], dtype=torch.long)
+        }
+
+
+model_name = "roberta-base"
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+model = AutoModelForSequenceClassification.from_pretrained(model_name, num_labels=len(label_map))
+
+# Replace oversampling code
+from sklearn.utils import resample
+max_count = df["Label"].value_counts().max()
+df_balanced = pd.concat([
+    resample(group, replace=True, n_samples=max_count, random_state=42)
+    for _, group in df.groupby("Label")
+])
+
+tokenizer = AutoTokenizer.from_pretrained("roberta-base")
+train_dataset = RedditDataset(X_train, y_train, tokenizer)
+val_dataset = RedditDataset(X_val, y_val, tokenizer)
+
+training_args = TrainingArguments(
+    output_dir="./results",
+    per_device_train_batch_size=8,
+    per_device_eval_batch_size=8,
+    num_train_epochs=5,
+    weight_decay=0.01,
+    logging_dir="./logs",
+    logging_steps=10,
+    do_eval=True,
+    save_steps=500  # Save periodically
+)
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    preds = torch.argmax(torch.tensor(logits), axis=1)
+    return {
+        "accuracy": accuracy_score(labels, preds),
+        "macro_f1": f1_score(labels, preds, average="macro"),
+        "weighted_f1": f1_score(labels, preds, average="weighted")
+    }
+
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_dataset,
+    eval_dataset=val_dataset,
+    compute_metrics=compute_metrics
+)
+
+trainer.train()
+
+model.save_pretrained("./final_mental_health_model")
+tokenizer.save_pretrained("./final_mental_health_model")
+import torch
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import confusion_matrix, classification_report, accuracy_score, f1_score
+
+predictions = trainer.predict(val_dataset)
+y_true = predictions.label_ids
+y_pred = torch.argmax(torch.tensor(predictions.predictions), axis=1).numpy()
+
+cm = confusion_matrix(y_true, y_pred)
+labels = list(label_map.keys())
+
+plt.figure(figsize=(8, 6))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=labels, yticklabels=labels)
+plt.xlabel('Predicted Label')
+plt.ylabel('True Label')
+plt.title('Confusion Matrix')
+plt.show()
+
+accuracy = accuracy_score(y_true, y_pred)
+print(f"\nAccuracy: {accuracy:.4f}\n")
+
+report = classification_report(y_true, y_pred, target_names=labels, digits=2)
+print(report)
+
+report_dict = classification_report(y_true, y_pred, target_names=labels, output_dict=True)
+f1_scores = [report_dict[label]['f1-score'] for label in labels]
+
+plt.figure(figsize=(8, 5))
+sns.barplot(x=labels, y=f1_scores, palette='viridis')
+plt.ylim(0, 1)
+plt.title('F1-Score per Class')
+plt.ylabel('F1-Score')
+plt.xlabel('Class')
+plt.show()
